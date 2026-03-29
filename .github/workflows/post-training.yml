@@ -1,0 +1,120 @@
+name: "Phase 2: Validate & Package"
+
+on:
+  schedule:
+    - cron: "*/15 8-23 * * *" # Every 15 min, 08:00-23:59 UTC
+  workflow_dispatch: # Manual trigger when you know training is done
+
+concurrency:
+  group: post-training
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Check if already processed
+        id: marker
+        run: |
+          BUCKET="${{ vars.GCS_BUCKET }}"
+          if gsutil -q stat "gs://${BUCKET}/outputs/cnn_baseline/.ci_complete"; then
+            echo "already_done=true" >> "$GITHUB_OUTPUT"
+            echo "Already processed. Skipping."
+          else
+            echo "already_done=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check if all 5 folds are complete
+        id: check
+        if: steps.marker.outputs.already_done != 'true'
+        run: |
+          BUCKET="${{ vars.GCS_BUCKET }}"
+          ALL_DONE=true
+          for fold in 0 1 2 3 4; do
+            if ! gsutil -q stat "gs://${BUCKET}/outputs/cnn_baseline/best_model_fold${fold}.pth"; then
+              echo "Fold ${fold} not ready yet."
+              ALL_DONE=false
+              break
+            fi
+          done
+
+          # Also check for config.json and label2idx.json
+          if [ "$ALL_DONE" = "true" ]; then
+            for f in config.json label2idx.json; do
+              if ! gsutil -q stat "gs://${BUCKET}/outputs/cnn_baseline/${f}"; then
+                echo "${f} not found yet."
+                ALL_DONE=false
+                break
+              fi
+            done
+          fi
+
+          echo "all_done=${ALL_DONE}" >> "$GITHUB_OUTPUT"
+          if [ "$ALL_DONE" = "false" ]; then
+            echo "Not all outputs ready. Will check again in 15 minutes."
+          fi
+
+      - name: Download outputs from GCS
+        if: steps.marker.outputs.already_done != 'true' && steps.check.outputs.all_done == 'true'
+        run: bash scripts/download_outputs.sh ${{ vars.GCS_BUCKET }} outputs/cnn_baseline
+
+      - uses: actions/setup-python@v5
+        if: steps.marker.outputs.already_done != 'true' && steps.check.outputs.all_done == 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU-only dependencies
+        if: steps.marker.outputs.already_done != 'true' && steps.check.outputs.all_done == 'true'
+        run: |
+          pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install timm soundfile numpy pandas scikit-learn
+
+      - name: Validate all 5 folds
+        if: steps.marker.outputs.already_done != 'true' && steps.check.outputs.all_done == 'true'
+        run: |
+          for fold in 0 1 2 3 4; do
+            echo ""
+            echo "========== Fold ${fold} =========="
+            python scripts/validate_checkpoint.py outputs/cnn_baseline --fold "$fold"
+          done
+
+      - name: Write CI completion marker to GCS
+        if: steps.marker.outputs.already_done != 'true' && steps.check.outputs.all_done == 'true'
+        run: |
+          echo "Validated at $(date -u)" | \
+            gsutil cp - "gs://${{ vars.GCS_BUCKET }}/outputs/cnn_baseline/.ci_complete"
+
+      - name: Upload model package as artifact
+        if: steps.marker.outputs.already_done != 'true' && steps.check.outputs.all_done == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaggle-model-package
+          path: outputs/cnn_baseline/
+          retention-days: 30
+
+      - name: Summary
+        if: steps.marker.outputs.already_done != 'true' && steps.check.outputs.all_done == 'true'
+        run: |
+          echo "## Checkpoints Validated" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "All 5 folds validated on CPU." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Next steps:**" >> "$GITHUB_STEP_SUMMARY"
+          echo "1. Download the \`kaggle-model-package\` artifact from this run" >> "$GITHUB_STEP_SUMMARY"
+          echo "2. Upload to Kaggle: \`python scripts/kaggle_upload.py outputs/cnn_baseline --slug YOUR_USER/birdclef2026-model\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "You can now disable this cron: \`gh workflow disable post-training.yml\`" >> "$GITHUB_STEP_SUMMARY"

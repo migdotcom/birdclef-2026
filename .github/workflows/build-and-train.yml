@@ -1,0 +1,83 @@
+name: "Phase 1: Build & Submit Training"
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "notebooks/**"
+      - "*.md"
+  workflow_dispatch:
+    inputs:
+      gpu:
+        description: "GPU type"
+        default: "t4"
+        type: choice
+        options:
+          - t4
+          - l4
+          - a100
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build training container (Cloud Build)
+        run: bash scripts/vertex_build.sh ${{ vars.GCP_PROJECT }} ${{ vars.GCP_REGION }}
+
+      - name: Verify training data in GCS
+        run: |
+          echo "Checking gs://${{ vars.GCS_BUCKET }}/data/birdclef-2026/ ..."
+          gsutil ls "gs://${{ vars.GCS_BUCKET }}/data/birdclef-2026/" > /dev/null
+          echo "Data found."
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Vertex AI SDK
+        run: pip install google-cloud-aiplatform
+
+      - name: Submit all 5 folds to Vertex AI
+        env:
+          GPU: ${{ inputs.gpu || vars.GPU_TYPE || 't4' }}
+        run: |
+          python scripts/vertex_submit.py \
+            --project ${{ vars.GCP_PROJECT }} \
+            --bucket ${{ vars.GCS_BUCKET }} \
+            --region ${{ vars.GCP_REGION }} \
+            --fold -1 \
+            --gpu "$GPU" \
+            --skip-checks 2>&1 | tee vertex_submit_output.txt
+
+      - name: Save job info
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vertex-job-info
+          path: vertex_submit_output.txt
+          retention-days: 7
+
+      - name: Summary
+        run: |
+          echo "## Training Submitted" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Project:** ${{ vars.GCP_PROJECT }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **GPU:** ${{ inputs.gpu || vars.GPU_TYPE || 't4' }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Monitor:** [Vertex AI Console](https://console.cloud.google.com/vertex-ai/training/custom-jobs?project=${{ vars.GCP_PROJECT }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Phase 2 will auto-detect completion and validate checkpoints." >> "$GITHUB_STEP_SUMMARY"

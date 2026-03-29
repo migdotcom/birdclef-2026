@@ -1,0 +1,13 @@
+.git
+.venv
+__pycache__
+*.pyc
+notebooks/
+docs/
+data/
+outputs/
+*.zip
+.gcloudignore
+.dockerignore
+.claude/
+*.md
