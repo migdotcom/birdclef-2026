@@ -33,11 +33,37 @@ gcloud artifacts repositories create "$REPO" \
 # Build remotely via Cloud Build and push to Artifact Registry.
 # Uses .gcloudignore to exclude notebooks, docs, data, outputs, etc.
 # 30-min timeout — the pytorch/cuda base image is large on first pull.
-gcloud builds submit \
+# --async: submit and poll status instead of streaming logs (avoids needing Viewer role).
+BUILD_ID=$(gcloud builds submit \
     --tag "$FULL_IMAGE" \
     --project "$PROJECT" \
     --timeout=1800 \
-    --quiet
+    --async \
+    --format="value(id)" \
+    --quiet)
+
+echo "Build submitted: ${BUILD_ID}"
+echo "Logs: https://console.cloud.google.com/cloud-build/builds/${BUILD_ID}?project=${PROJECT}"
+echo ""
+echo "Waiting for build to complete..."
+
+# Poll until done (avoids log-streaming permission issues in CI)
+while true; do
+    STATUS=$(gcloud builds describe "$BUILD_ID" --project="$PROJECT" --format="value(status)" 2>/dev/null)
+    case "$STATUS" in
+        SUCCESS)
+            echo "Build succeeded."
+            break
+            ;;
+        FAILURE|INTERNAL_ERROR|TIMEOUT|CANCELLED|EXPIRED)
+            echo "Build failed with status: ${STATUS}"
+            exit 1
+            ;;
+        *)
+            sleep 15
+            ;;
+    esac
+done
 
 echo ""
 echo "=== Done ==="
